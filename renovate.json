@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "github>lightwell-experience/renovate-config:java-remediated#1.0.2"
+  ],
+  "dependencyDashboard": {
+      "enabled": true,
+      "autoclose": true,
+      "osvVulnerabilitySummary": "all",
+      "labels": [ "dependencies" ]
+  },
+  "osvVulnerabilityAlerts": true,
+  "prHourlyLimit": 10,
+  "hostRules": [
+    {
+      "hostType": "maven",
+      "matchHost": "packages.redhat.com",
+      "username": "{{ secrets.RENOVATE_LW_USERNAME }}",
+      "password": "{{ secrets.RENOVATE_LW_PASSWORD }}"
+    }
+  ],    
+  "packageRules": [
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["maven"],
+      "matchDepTypes": ["dependencies"],
+      "matchUpdateTypes": ["minor", "patch" ],
+      "groupName": "dependencies (non-major)",
+      "groupSlug": "dependencies-non-major"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["maven"],
+      "registryUrls": [
+        "https://packages.redhat.com/lightwell/java/remediated",
+        "https://packages.redhat.com/lightwell/java/validated",
+        "https://repo.maven.apache.org/maven2"
+      ]
+    }
+  ]
+}
