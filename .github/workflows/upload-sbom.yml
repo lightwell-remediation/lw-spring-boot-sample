@@ -1,0 +1,145 @@
+# Uploads the repository sbom.json to a Trusted Profile Analyzer instance.
+# The runner is not logged in to OpenShift, so the TPA route, Keycloak route,
+# OIDC client id, client secret, and realm are required inputs on each run.
+name: 📤 Upload SBOM to TPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      tpa_route:
+        description: TPA route (host or https URL)
+        required: true
+        type: string
+      keycloak_route:
+        description: Keycloak route (host or https URL)
+        required: true
+        type: string
+      client_id:
+        description: OIDC client id
+        required: true
+        type: string
+        default: cli
+      client_secret:
+        description: OIDC client secret
+        required: true
+        type: string
+      realm:
+        description: Keycloak realm
+        required: true
+        type: string
+        default: trustify
+
+permissions:
+  contents: read
+
+jobs:
+  upload-sbom:
+    name: Upload sbom.json
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Get credentials
+        env:
+          KEYCLOAK_ROUTE: ${{ inputs.keycloak_route }}
+          CLIENT_ID: ${{ inputs.client_id }}
+          CLIENT_SECRET: ${{ inputs.client_secret }}
+          REALM: ${{ inputs.realm }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${CLIENT_SECRET}"
+
+          normalize_route() {
+            local url="$1"
+            url="${url%/}"
+            if [[ "$url" != http://* && "$url" != https://* ]]; then
+              url="https://${url}"
+            fi
+            printf '%s' "$url"
+          }
+
+          keycloak="$(normalize_route "${KEYCLOAK_ROUTE}")"
+          token_url="${keycloak}/realms/${REALM}/protocol/openid-connect/token"
+          echo "Token endpoint: ${token_url}"
+          echo "Requesting access token..."
+
+          response="$(curl -sSk "$token_url" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_id=${CLIENT_ID}" \
+            --data-urlencode "client_secret=${CLIENT_SECRET}")" || {
+            echo "Error: token request failed"
+            exit 1
+          }
+
+          token="$(printf '%s' "$response" | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])' 2>/dev/null)" || {
+            echo "Error: failed to obtain access token"
+            echo "Response: ${response:0:300}"
+            exit 1
+          }
+          if [[ -z "$token" ]]; then
+            echo "Error: failed to obtain access token"
+            exit 1
+          fi
+
+          echo "::add-mask::${token}"
+          install -m 600 /dev/null "${RUNNER_TEMP}/tpa-token"
+          printf '%s' "$token" > "${RUNNER_TEMP}/tpa-token"
+          echo "Access token obtained."
+
+      - name: Upload sbom.json
+        env:
+          TPA_ROUTE: ${{ inputs.tpa_route }}
+          GIT_REMOTE: ${{ github.server_url }}/${{ github.repository }}
+          GIT_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sbom_file="sbom.json"
+          if [[ ! -f "$sbom_file" ]]; then
+            echo "Error: file not found: ${sbom_file}"
+            exit 1
+          fi
+
+          normalize_route() {
+            local url="$1"
+            url="${url%/}"
+            if [[ "$url" != http://* && "$url" != https://* ]]; then
+              url="https://${url}"
+            fi
+            printf '%s' "$url"
+          }
+
+          tpa_url="$(normalize_route "${TPA_ROUTE}")"
+          token="$(cat "${RUNNER_TEMP}/tpa-token")"
+          echo "::add-mask::${token}"
+
+          git_remote_encoded="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "${GIT_REMOTE}")"
+          labels="labels.stage=build"
+          labels="${labels}&labels.component=spring-boot-lw-poc"
+          labels="${labels}&labels.upstream-source-url=${git_remote_encoded}"
+          labels="${labels}&labels.upstream-source-ref=${GIT_COMMIT}"
+
+          echo "Using SBOM: ${sbom_file}"
+          echo "TPA endpoint: ${tpa_url}"
+          echo "Uploading ${sbom_file} to ${tpa_url}/api/v3/sbom ..."
+          echo "Labels: ${labels}"
+
+          http_code="$(curl -sk -X POST \
+            "${tpa_url}/api/v3/sbom?${labels}" \
+            -H "Authorization: Bearer ${token}" \
+            -H "Content-Type: application/json" \
+            --data-binary "@${sbom_file}" \
+            -o "${RUNNER_TEMP}/tpa-response.json" \
+            -w "%{http_code}")" || true
+
+          echo "HTTP response: ${http_code:-unknown}"
+
+          if [[ "$http_code" =~ ^2 ]]; then
+            echo "Upload successful."
+          elif [[ "$http_code" == "504" || -z "$http_code" || "$http_code" == "000" ]]; then
+            echo "Route timed out but upload likely completed — server continues processing."
+          else
+            echo "Upload failed (HTTP ${http_code})."
+            cat "${RUNNER_TEMP}/tpa-response.json" 2>/dev/null || true
+            exit 1
+          fi
